@@ -7,6 +7,7 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.os.SystemClock;
+import android.os.UserManager;
 import android.provider.Settings;
 
 import java.util.ArrayList;
@@ -67,6 +68,7 @@ final class Prefs {
 
     /** Bumped on every change that affects the home screen, so it rebuilds only when needed. */
     private static volatile int version;
+    private static String pendingThisProcess = "";
 
     private final Context ctx;
     private final SharedPreferences sp;
@@ -87,12 +89,7 @@ final class Prefs {
     }
 
     void setFavorites(List<String> list) {
-        StringBuilder sb = new StringBuilder();
-        for (String c : list) {
-            if (sb.length() > 0) sb.append(',');
-            sb.append(c);
-        }
-        sp.edit().putString(FAVORITES, sb.toString()).apply();
+        sp.edit().putString(FAVORITES, android.text.TextUtils.join(",", list)).apply();
         changed();
     }
 
@@ -112,16 +109,30 @@ final class Prefs {
         setFavorites(f);
     }
 
-    /** Moves a favorite one step left (-1) or right (+1). Returns its new index. */
-    int moveFavorite(String component, int delta) {
-        List<String> f = favorites();
-        int i = f.indexOf(component);
-        int j = i + delta;
-        if (i < 0 || j < 0 || j >= f.size()) return i;
-        f.remove(i);
-        f.add(j, component);
-        setFavorites(f);
-        return j;
+    boolean newestFirst() { return sp.getBoolean("newest_first", false); }
+    void setNewestFirst(boolean value) { sp.edit().putBoolean("newest_first", value).apply(); changed(); }
+
+    String pendingTile() {
+        String tag = sp.getString("pending_tile", "");
+        if (tag.isEmpty()) return tag;
+        int recorded = sp.getInt("pending_tile_boot", -1), current = bootCount();
+        boolean sameBoot = recorded >= 0 && current >= 0 ? recorded == current
+                : tag.equals(pendingThisProcess);
+        if (!sameBoot) {
+            setPendingTile("");
+            return "";
+        }
+        return tag;
+    }
+
+    void setPendingTile(String tag) {
+        SharedPreferences.Editor edit = sp.edit();
+        // On firmware that hides BOOT_COUNT, keep the return target only while
+        // this process lives. After a reboot, cold start must select the first tile.
+        pendingThisProcess = tag;
+        if (tag.isEmpty()) edit.remove("pending_tile").remove("pending_tile_boot");
+        else edit.putString("pending_tile", tag).putInt("pending_tile_boot", bootCount());
+        edit.apply();
     }
 
     // ---------------------------------------------------------------- hidden
@@ -131,9 +142,22 @@ final class Prefs {
     }
 
     void setHidden(String component, boolean hide) {
+        setHidden(component, hide, -1);
+    }
+
+    /** Change visibility and its favorite slot together, including undo after a hide. */
+    void setHidden(String component, boolean hide, int restoreIndex) {
         Set<String> h = hidden();
         if (hide) h.add(component); else h.remove(component);
-        sp.edit().putStringSet(HIDDEN, h).apply();
+        SharedPreferences.Editor edit = sp.edit().putStringSet(HIDDEN, h);
+        List<String> favorites = favorites();
+        if (hide && favorites.remove(component)) {
+            edit.putString(FAVORITES, android.text.TextUtils.join(",", favorites));
+        } else if (!hide && restoreIndex >= 0 && !favorites.contains(component)) {
+            favorites.add(Math.min(restoreIndex, favorites.size()), component);
+            edit.putString(FAVORITES, android.text.TextUtils.join(",", favorites));
+        }
+        edit.apply();
         changed();
     }
 
@@ -238,14 +262,34 @@ final class Prefs {
 
     static final int[] IDLE_MINUTES = {0, 1, 3, 5, 10};
     static final int[] MARGINS = {0, 2, 4, 6};
-    static final String[] TILE_SIZES = {"6 в ряд", "5 в ряд", "4 в ряд"};
+    static final String[] TILE_COUNTS = {"6 в ряд", "5 в ряд", "4 в ряд"};
+    static final String[] DOCK_POSITIONS = {"Внизу", "По центру"};
+    static final String[] DOCK_SIZES = {"Обычные", "Средние", "Мелкие"};
 
-    boolean hideNames() { return sp.getBoolean(HIDE_NAMES, false); }
-    void setHideNames(boolean value) { sp.edit().putBoolean(HIDE_NAMES, value).apply(); changed(); }
+    static final int NAMES_ALL = 0, NAMES_FOCUSED = 1, NAMES_NONE = 2;
+    static final String[] NAME_MODES = {"На всех плитках", "Только у выбранной", "Скрыть все"};
 
-    int tileSize() { return Math.max(0, Math.min(2, sp.getInt(TILE_SIZE, 0))); }
-    int tilesPerRow() { return 6 - tileSize(); }
-    void setTileSize(int value) { sp.edit().putInt(TILE_SIZE, value).apply(); changed(); }
+    int nameMode() {
+        int oldMode = sp.getBoolean(HIDE_NAMES, false) ? NAMES_NONE : NAMES_ALL;
+        return Math.max(NAMES_ALL, Math.min(NAMES_NONE, sp.getInt("name_mode", oldMode)));
+    }
+
+    void setNameMode(int mode) {
+        sp.edit().putInt("name_mode", mode).apply();
+        changed();
+    }
+
+    // Keep using the 1.4 key, which stored the number of columns as a size preset.
+    int tileCountIndex() { return Math.max(0, Math.min(2, sp.getInt(TILE_SIZE, 0))); }
+    int tilesPerRow() { return 6 - tileCountIndex(); }
+    void setTileCountIndex(int value) { sp.edit().putInt(TILE_SIZE, value).apply(); changed(); }
+
+    int dockPosition() { return sp.getBoolean("center_dock", false) ? 1 : 0; }
+    boolean centerDock() { return dockPosition() == 1; }
+    void setDockPosition(int value) { sp.edit().putBoolean("center_dock", value == 1).apply(); changed(); }
+
+    int dockSize() { return Math.max(0, Math.min(2, sp.getInt("dock_size", 0))); }
+    void setDockSize(int value) { sp.edit().putInt("dock_size", value).apply(); changed(); }
 
     boolean twoRows() { return sp.getBoolean(TWO_ROWS, false); }
     void setTwoRows(boolean value) { sp.edit().putBoolean(TWO_ROWS, value).apply(); changed(); }
@@ -312,6 +356,16 @@ final class Prefs {
 
     int idleMode() {
         return sp.getInt(IDLE_MODE, IDLE_CLOCK);
+    }
+
+    String albumUri() { return sp.getString("slide_album", ""); }
+
+    String albumLabel() { return sp.getString("slide_album_label", "Стандартные папки"); }
+
+    void setAlbum(String uri, String label) {
+        sp.edit().putString("slide_album", uri).putString("slide_album_label", label)
+                .putInt(IDLE_MODE, IDLE_SLIDES).apply();
+        changed();
     }
 
     void setIdleMode(int m) {
@@ -478,6 +532,11 @@ final class Prefs {
         // Persist passive mode before changing HOME. On manual restore, clear it last.
         if (off) sp.edit().putBoolean(SELF_DISABLED, true).putBoolean(RETURN_AFTER_SERVICE, false).commit();
         boolean keepRegular = !off || !hasOtherHome();
+        if (off && keepRegular && earlyBoot() && !userUnlocked()) {
+            // Until unlock this may be the only launchable HOME. It will show a
+            // minimal recovery screen and repeat the handoff after unlock.
+            return;
+        }
         pm.setComponentEnabledSetting(regular(), keepRegular ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED : no,
                 PackageManager.DONT_KILL_APP);
         pm.setComponentEnabledSetting(early(), no, PackageManager.DONT_KILL_APP);
@@ -486,9 +545,8 @@ final class Prefs {
 
     boolean hasOtherHome() {
         Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
-        // The normal stock launcher may become launchable only after user storage unlocks.
-        int flags = PackageManager.MATCH_DEFAULT_ONLY | PackageManager.MATCH_DIRECT_BOOT_AWARE
-                | PackageManager.MATCH_DIRECT_BOOT_UNAWARE;
+        int flags = PackageManager.MATCH_DEFAULT_ONLY | PackageManager.MATCH_DIRECT_BOOT_AWARE;
+        if (userUnlocked()) flags |= PackageManager.MATCH_DIRECT_BOOT_UNAWARE;
         for (ResolveInfo ri : ctx.getPackageManager().queryIntentActivities(home, flags)) {
             if (ri.activityInfo == null || !ri.activityInfo.exported) continue;
             if (ri.activityInfo.permission != null && ctx.checkSelfPermission(ri.activityInfo.permission)
@@ -500,6 +558,11 @@ final class Prefs {
                     || !ri.activityInfo.targetActivity.endsWith(".FallbackHome"))) return true;
         }
         return false;
+    }
+
+    boolean userUnlocked() {
+        UserManager manager = (UserManager) ctx.getSystemService(Context.USER_SERVICE);
+        return manager == null || manager.isUserUnlocked();
     }
 
     /** Early boot was switched off by the crash guard; shown once in settings. */
@@ -523,7 +586,12 @@ final class Prefs {
 
     boolean serviceOn() {
         String s = Settings.Secure.getString(ctx.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-        return s != null && s.contains(ctx.getPackageName() + "/");
+        if (s == null) return false;
+        ComponentName service = new ComponentName(ctx, KeyService.class);
+        for (String item : s.split(":")) {
+            if (service.equals(ComponentName.unflattenFromString(item))) return true;
+        }
+        return false;
     }
 
     /** False while the user is only looking around: the system still opens another launcher on Home. */

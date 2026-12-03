@@ -22,7 +22,6 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.File;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -36,6 +35,8 @@ public class SettingsActivity extends Activity {
     private Prefs prefs;
     private LinearLayout list;
     private int focusIndex;
+    private int idleRowIndex;
+    private boolean returningFromPreview;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -52,13 +53,17 @@ public class SettingsActivity extends Activity {
         list.setPadding(Ui.dp(this, 120), Ui.dp(this, 32), Ui.dp(this, 120), Ui.dp(this, 48));
         scroll.addView(list);
         setContentView(scroll);
-        if (state != null) openGroup = state.getInt(OPEN_GROUP, GROUP_NONE);
+        if (state != null) {
+            openGroup = state.getInt(OPEN_GROUP, GROUP_NONE);
+            returningFromPreview = state.getBoolean("return_to_idle_mode");
+        }
     }
 
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putInt(OPEN_GROUP, openGroup);
+        out.putBoolean("return_to_idle_mode", returningFromPreview);
     }
 
     @Override
@@ -67,6 +72,11 @@ public class SettingsActivity extends Activity {
         resumed = true;
         prefs.setReturnAfterService(false);
         build();
+        if (returningFromPreview && openGroup == GROUP_HOME) {
+            returningFromPreview = false;
+            View row = list.findViewWithTag(idleRowIndex);
+            if (row != null) row.requestFocusFromTouch();
+        }
     }
 
     private void build() {
@@ -160,7 +170,7 @@ public class SettingsActivity extends Activity {
                         public void run() { pickBackground(); }
                     });
             if (prefs.background() == Wallpaper.VIDEO) {
-                action("Сменить видеообои", "Видео воспроизводится по кругу без звука", null, () -> videoPicker().open());
+                action("Сменить видеообои", "Видео воспроизводится по кругу без звука", null, () -> mediaPicker().open(MediaPicker.Mode.VIDEO));
             }
             if (prefs.background() == Wallpaper.IMAGE) {
                 toggle("Медленный наезд", "Картинка очень медленно приближается и смещается, как в документальном кино",
@@ -250,11 +260,19 @@ public class SettingsActivity extends Activity {
                             });
                         }
                     });
-            toggle("Скрыть названия приложений", "Убрать подписи плиток и крупное название выбранного приложения",
-                    prefs.hideNames(), prefs::setHideNames);
-            action("Размер плиток", "Сколько приложений помещается в одном ряду на обеих вкладках",
-                    Prefs.TILE_SIZES[prefs.tileSize()], () ->
-                            choose("Размер плиток", Prefs.TILE_SIZES, prefs.tileSize(), prefs::setTileSize));
+            action("Названия приложений", "Где показывать названия при выборе плитки",
+                    Prefs.NAME_MODES[prefs.nameMode()], () ->
+                            choose("Названия приложений", Prefs.NAME_MODES, prefs.nameMode(), prefs::setNameMode));
+            action("Плиток в ряду", "На главном экране и во вкладке «Приложения»",
+                    Prefs.TILE_COUNTS[prefs.tileCountIndex()], () ->
+                            choose("Плиток в ряду", Prefs.TILE_COUNTS, prefs.tileCountIndex(), prefs::setTileCountIndex));
+            action("Размер плиток на главной", null,
+                    Prefs.DOCK_SIZES[prefs.dockSize()], () ->
+                            choose("Размер плиток на главной", Prefs.DOCK_SIZES, prefs.dockSize(), prefs::setDockSize));
+            action("Расположение плиток на главной", null,
+                    Prefs.DOCK_POSITIONS[prefs.dockPosition()], () ->
+                            choose("Расположение плиток на главной", Prefs.DOCK_POSITIONS,
+                                    prefs.dockPosition(), prefs::setDockPosition));
             toggle("Два ряда приложений", "На главном экране и в разделе «Часто открываете»",
                     prefs.twoRows(), prefs::setTwoRows);
             toggle("Температура устройства", "Рядом с Wi-Fi появится показание с названием датчика. Если градусов нет, возможен системный статус нагрева.",
@@ -276,11 +294,13 @@ public class SettingsActivity extends Activity {
                     minutesLabel(prefs.idleMinutes()), new Runnable() {
                         public void run() { pickIdle(); }
                     });
-            action("Режим ожидания", "Что показывать, когда меню погасло. Слайд-шоу берёт фото из папок "
-                            + "«Изображения», «Камера» и «Загрузки»",
+            idleRowIndex = rowCount;
+            action("Режим ожидания", "Что показывать, когда меню погасло",
                     Prefs.IDLE_MODES[prefs.idleMode()], new Runnable() {
                         public void run() { pickIdleMode(); }
                     });
+            action("Папка слайд-шоу", "Выбрать фотографии на устройстве или флешке",
+                    prefs.albumLabel(), () -> mediaPicker().open(MediaPicker.Mode.ALBUM));
             action("Отступы от краёв", "Если проектор обрезает края картинки (зум, трапеция)",
                     prefs.safeMargin() == 0 ? "нет" : prefs.safeMargin() + "%", new Runnable() {
                         public void run() { pickMargin(); }
@@ -337,7 +357,7 @@ public class SettingsActivity extends Activity {
                         public void run() { pickAutostart(); }
                     });
             action("Системные настройки", null, null, new Runnable() {
-                public void run() { open(new Intent(Settings.ACTION_SETTINGS)); }
+                public void run() { openDeviceSettings(); }
             });
             rowsIn = list;
         }
@@ -375,21 +395,31 @@ public class SettingsActivity extends Activity {
 
     private static final int REQ_SLIDES = 8;
 
+    private boolean chooseIdleMode(int which) {
+        boolean scopedAlbum = "content".equals(Uri.parse(prefs.albumUri()).getScheme());
+        if (which == Prefs.IDLE_SLIDES && !scopedAlbum
+                && checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, REQ_SLIDES);
+            return false;
+        }
+        prefs.setIdleMode(which);
+        build();
+        return true;
+    }
+
     private void pickIdleMode() {
         new AlertDialog.Builder(this)
                 .setTitle("Режим ожидания")
                 .setSingleChoiceItems(Prefs.IDLE_MODES, prefs.idleMode(), new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int which) {
-                        d.dismiss();
-                        if (which == Prefs.IDLE_SLIDES && checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
-                                != PackageManager.PERMISSION_GRANTED) {
-                            requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, REQ_SLIDES);
-                            return;
-                        }
-                        prefs.setIdleMode(which);
-                        build();
+                        if (!chooseIdleMode(which)) d.dismiss();
                     }
                 })
+                .setNeutralButton("Показать сейчас", (d, w) -> {
+                    returningFromPreview = true;
+                    startActivity(new Intent(this, IdlePreviewActivity.class));
+                })
+                .setPositiveButton("Готово", null)
                 .show();
     }
 
@@ -437,8 +467,8 @@ public class SettingsActivity extends Activity {
                 .setSingleChoiceItems(Wallpaper.MODES, prefs.background(), new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int which) {
                         d.dismiss();
-                        if (which == Wallpaper.IMAGE) pickImage();
-                        else if (which == Wallpaper.VIDEO) videoPicker().open();
+                        if (which == Wallpaper.IMAGE) mediaPicker().open(MediaPicker.Mode.IMAGE);
+                        else if (which == Wallpaper.VIDEO) mediaPicker().open(MediaPicker.Mode.VIDEO);
                         else {
                             prefs.setBackground(which);
                             build();
@@ -448,86 +478,25 @@ public class SettingsActivity extends Activity {
                 .show();
     }
 
-    private static final int REQ_STORAGE = 7;
-    private VideoPicker videoPicker;
+    private MediaPicker picker;
 
-    private VideoPicker videoPicker() {
-        if (videoPicker == null) videoPicker = new VideoPicker(this, prefs, this::build);
-        return videoPicker;
-    }
-
-    private void pickImage() {
-        if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, REQ_STORAGE);
-            return;
-        }
-        final List<File> files = Wallpaper.candidates();
-        if (files.isEmpty()) {
-            new AlertDialog.Builder(this)
-                    .setTitle("Картинок не найдено")
-                    .setMessage("Положите JPG или PNG в папку «Загрузки» (Download) или «Изображения» "
-                            + "(Pictures) на проекторе, например с флешки через файловый менеджер, и выберите снова.")
-                    .setPositiveButton("Понятно", null)
-                    .show();
-            return;
-        }
-        String[] names = new String[files.size()];
-        for (int i = 0; i < files.size(); i++) {
-            File f = files.get(i);
-            names[i] = f.getName() + "   ·   " + f.getParentFile().getName();
-        }
-        new AlertDialog.Builder(this)
-                .setTitle("Картинка для фона")
-                .setItems(names, new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int which) {
-                        final File src = files.get(which);
-                        final Toast wait = Toast.makeText(SettingsActivity.this, "Готовлю фон…", Toast.LENGTH_SHORT);
-                        wait.show();
-                        new Thread(new Runnable() {
-                            @Override public void run() {
-                                String err = null;
-                                try {
-                                    Wallpaper.set(SettingsActivity.this, src);
-                                } catch (Throwable e) {
-                                    err = e.getMessage();
-                                }
-                                final String error = err;
-                                runOnUiThread(new Runnable() {
-                                    @Override public void run() {
-                                        if (error != null) {
-                                            Toast.makeText(SettingsActivity.this, "Не получилось: " + error,
-                                                    Toast.LENGTH_LONG).show();
-                                            return;
-                                        }
-                                        prefs.setBackground(Wallpaper.IMAGE);
-                                        build();
-                                    }
-                                });
-                            }
-                        }, "wallpaper").start();
-                    }
-                })
-                .show();
+    private MediaPicker mediaPicker() {
+        if (picker == null) picker = new MediaPicker(this, prefs, this::build);
+        return picker;
     }
 
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
-        if (code == VideoPicker.READ_FILES) {
-            videoPicker().storageResult(results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED);
-            return;
-        }
+        super.onRequestPermissionsResult(code, perms, results);
         boolean granted = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
+        if (mediaPicker().storageResult(code, granted)) return;
         if (code == REQ_SLIDES) {
             if (granted) {
                 prefs.setIdleMode(Prefs.IDLE_SLIDES);
                 build();
             } else {
-                Toast.makeText(this, "Без доступа к файлам слайд-шоу не показать", Toast.LENGTH_LONG).show();
+                mediaPicker().open(MediaPicker.Mode.ALBUM);
             }
-        } else if (code == REQ_STORAGE && granted) {
-            pickImage();
-        } else if (code == REQ_STORAGE) {
-            Toast.makeText(this, "Без доступа к файлам картинку не выбрать", Toast.LENGTH_LONG).show();
         }
     }
 
@@ -598,8 +567,8 @@ public class SettingsActivity extends Activity {
         String pkg = ri == null || ri.activityInfo == null ? "android" : ri.activityInfo.packageName;
         String prefix = afterToggle ? "Режим переключён.\n\n" : "";
 
-        final Intent homeSettings = new Intent(Settings.ACTION_HOME_SETTINGS);
-        final boolean hasHomeSettings = resolves(homeSettings);
+        final Intent homeSettings = Apps.systemSettingsIntent(this, new Intent(Settings.ACTION_HOME_SETTINGS));
+        final boolean hasHomeSettings = homeSettings != null;
         if (pkg.equals(getPackageName()) && ri.activityInfo.name.equals(mine.getClassName())) {
             if (requestHomeRole()) return;
             AlertDialog.Builder status = new AlertDialog.Builder(this)
@@ -675,8 +644,7 @@ public class SettingsActivity extends Activity {
                     + mine.flattenToShortString());
             b.setPositiveButton("Открыть " + otherName, new DialogInterface.OnClickListener() {
                 @Override public void onClick(DialogInterface d, int w) {
-                    open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.parse("package:" + other)));
+                    openAppDetails(other);
                 }
             });
             b.setNegativeButton("Позже", null);
@@ -706,10 +674,7 @@ public class SettingsActivity extends Activity {
     @Override
     protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
-        if (code == VideoPicker.OPEN_DOCUMENT) {
-            if (result == RESULT_OK && data != null) videoPicker().documentSelected(data);
-            return;
-        }
+        if (mediaPicker().documentResult(code, result, data)) return;
         if (code != REQ_HOME_ROLE) return;
         build();
         if (prefs.isDefaultHome()) {
@@ -721,8 +686,9 @@ public class SettingsActivity extends Activity {
                     .setMessage("Можно выбрать вручную в системных настройках главного экрана.")
                     .setPositiveButton("Открыть", new DialogInterface.OnClickListener() {
                         @Override public void onClick(DialogInterface d, int w) {
-                            Intent hs = new Intent(Settings.ACTION_HOME_SETTINGS);
-                            if (resolves(hs)) open(hs);
+                            Intent hs = Apps.systemSettingsIntent(SettingsActivity.this,
+                                    new Intent(Settings.ACTION_HOME_SETTINGS));
+                            if (hs != null) open(hs);
                             else open(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
                                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                         }
@@ -776,7 +742,6 @@ public class SettingsActivity extends Activity {
                 .setMultiChoiceItems(labels, checked, new DialogInterface.OnMultiChoiceClickListener() {
                     @Override public void onClick(DialogInterface d, int which, boolean isChecked) {
                         prefs.setHidden(apps.get(which).component, isChecked);
-                        if (isChecked) prefs.removeFavorite(apps.get(which).component);
                     }
                 })
                 .setPositiveButton("Готово", new DialogInterface.OnClickListener() {
@@ -894,14 +859,13 @@ public class SettingsActivity extends Activity {
     private void openAccessibility() {
         // Classic Android TV registers this action, then immediately finishes its OEM link.
         // The same section is accessible through the normal device preferences.
-        ResolveInfo direct = getPackageManager().resolveActivity(
-                new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS), PackageManager.MATCH_DEFAULT_ONLY);
-        if (direct != null && direct.activityInfo != null
-                && "com.android.tv.settings".equals(direct.activityInfo.packageName)
-                && "com.android.tv.settings.oemlink.AccessibilitySettingsActivity".equals(direct.activityInfo.name)) {
+        Intent settings = Apps.systemSettingsIntent(this, new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        ComponentName direct = settings == null ? null : settings.getComponent();
+        if (direct != null && "com.android.tv.settings".equals(direct.getPackageName())
+                && "com.android.tv.settings.oemlink.AccessibilitySettingsActivity".equals(direct.getClassName())) {
             try {
-                android.content.res.Resources res = getPackageManager().getResourcesForApplication(direct.activityInfo.packageName);
-                int flavor = res.getIdentifier("config_tvSettingsFlavor", "string", direct.activityInfo.packageName);
+                android.content.res.Resources res = getPackageManager().getResourcesForApplication(direct.getPackageName());
+                int flavor = res.getIdentifier("config_tvSettingsFlavor", "string", direct.getPackageName());
                 if (flavor != 0 && "Classic".equals(res.getString(flavor))) {
                     accessibilityHelp();
                     return;
@@ -933,7 +897,7 @@ public class SettingsActivity extends Activity {
         }
         // Other settings apps, only by the name of the main screen: a loose match would also
         // open its sub-screens, such as the captions.
-        for (PackageInfo p : settingsApps()) {
+        for (PackageInfo p : Apps.systemSettingsPackages(this, PackageManager.GET_ACTIVITIES)) {
             if (p.activities == null) continue;
             for (ActivityInfo a : p.activities) {
                 String n = a.name.toLowerCase();
@@ -944,56 +908,27 @@ public class SettingsActivity extends Activity {
             }
         }
         List<Intent> out = new ArrayList<>();
-        for (String n : names) out.add(screen(n));
-        return out;
-    }
-
-    /** Installed apps with "settings" in the package name, with their activities. */
-    private List<PackageInfo> settingsApps() {
-        List<PackageInfo> out = new ArrayList<>();
-        PackageManager pm = getPackageManager();
-        try {
-            for (PackageInfo p : pm.getInstalledPackages(0)) {
-                String name = p.packageName;
-                if (name.toLowerCase().contains("setting") && !name.contains("stubs")) {
-                    out.add(pm.getPackageInfo(name, PackageManager.GET_ACTIVITIES));
-                }
-            }
-        } catch (Exception ignored) {
-            // A firmware may refuse this list; the screens found so far are still tried.
+        for (String n : names) {
+            Intent candidate = Apps.systemSettingsIntent(this, new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    .setComponent(ComponentName.unflattenFromString(n)));
+            if (candidate != null) out.add(candidate);
         }
         return out;
     }
 
-    /** Settings of the device. The standard request may land in a stub too, so a real app is preferred. */
     private void openDeviceSettings() {
-        PackageManager pm = getPackageManager();
-        // The stock Android TV settings first: vendor settings apps may hide this section.
-        Intent stock = pm.getLeanbackLaunchIntentForPackage("com.android.tv.settings");
-        if (stock != null) {
-            open(stock);
-            return;
+        Intent settings = Apps.deviceSettingsIntent(this);
+        if (settings != null) {
+            open(settings);
+        } else {
+            Toast.makeText(this, "Настройки устройства не найдены. Откройте их кнопкой на пульте", Toast.LENGTH_LONG).show();
         }
-        Intent standard = new Intent(Settings.ACTION_SETTINGS);
-        ResolveInfo ri = pm.resolveActivity(standard, 0);
-        if (ri != null && !ri.activityInfo.packageName.contains("stubs")) {
-            open(standard);
-            return;
-        }
-        for (PackageInfo p : settingsApps()) {
-            Intent i = pm.getLeanbackLaunchIntentForPackage(p.packageName);
-            if (i == null) i = pm.getLaunchIntentForPackage(p.packageName);
-            if (i != null) {
-                open(i);
-                return;
-            }
-        }
-        Toast.makeText(this, "Настройки устройства не найдены. Откройте их кнопкой на пульте", Toast.LENGTH_LONG).show();
     }
 
-    private static Intent screen(String flattened) {
-        return new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                .setComponent(ComponentName.unflattenFromString(flattened));
+    private void openAppDetails(String packageName) {
+        Intent details = Apps.systemSettingsIntent(this, new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", packageName, null)));
+        if (details != null) open(details); else openDeviceSettings();
     }
 
     /**
@@ -1001,33 +936,55 @@ public class SettingsActivity extends Activity {
      * the Home key, so that goes first.
      */
     private void restoreOtherHome() {
-        if (prefs.serviceOn()) {
-            new AlertDialog.Builder(this)
-                    .setTitle("Сначала отключите кнопку «Домой»")
-                    .setMessage("Пока она подключена, пульт будет открывать Luch. Выключите на системном экране «"
-                            + getString(R.string.key_service_label)
-                            + "», вернитесь сюда и нажмите «Другая оболочка» ещё раз.")
-                    .setPositiveButton("Отключить", new DialogInterface.OnClickListener() {
-                        @Override public void onClick(DialogInterface d, int w) { openAccessibility(); }
-                    })
-                    .setNegativeButton("Отмена", null)
-                    .show();
+        if (!prefs.serviceOn()) {
+            openOtherHomeChoice();
             return;
         }
-        Intent chooser = new Intent(Settings.ACTION_HOME_SETTINGS);
-        if (resolves(chooser)) {
+        new AlertDialog.Builder(this)
+                .setTitle("Отключить кнопку «Домой» в Luch?")
+                .setMessage("Luch отключит свою службу и откроет системный выбор главного экрана.")
+                .setPositiveButton("Отключить и продолжить", (dialog, which) -> {
+                    if (KeyService.requestDisable() && prefs.serviceOn()) {
+                        list.postDelayed(() -> {
+                            if (!isFinishing() && resumed) finishOtherHomeRequest();
+                        }, 350);
+                    } else {
+                        finishOtherHomeRequest();
+                    }
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void finishOtherHomeRequest() {
+        if (!prefs.serviceOn()) {
+            openOtherHomeChoice();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Кнопка «Домой» всё ещё подключена")
+                .setMessage("В настройках устройства откройте «Специальные возможности» и выключите «"
+                        + getString(R.string.key_service_label)
+                        + "». Пока служба включена, кнопка «Домой» может открывать Luch после смены оболочки.")
+                .setPositiveButton("Спецвозможности", (dialog, which) -> openAccessibility())
+                .setNeutralButton("Выбор оболочки", (dialog, which) -> openOtherHomeChoice())
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void openOtherHomeChoice() {
+        Intent chooser = Apps.systemSettingsIntent(this, new Intent(Settings.ACTION_HOME_SETTINGS));
+        if (chooser != null) {
             open(chooser);
             return;
         }
         new AlertDialog.Builder(this)
                 .setTitle("Другая оболочка")
-                .setMessage("Откроется страница приложения Luch. Выберите «Открывать по умолчанию» или "
-                        + "«Очистить действия по умолчанию»: при следующем нажатии «Домой» система "
-                        + "предложит выбрать оболочку.")
+                .setMessage("В настройках Android откройте сведения о приложении Luch. В разделе «Открывать по умолчанию» "
+                        + "очистите действия по умолчанию. Затем нажмите «Домой» и выберите другую оболочку, если Android предложит выбор.")
                 .setPositiveButton("Открыть", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
-                        open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.parse("package:" + getPackageName())));
+                        openAppDetails(getPackageName());
                     }
                 })
                 .setNegativeButton("Отмена", null)
@@ -1086,6 +1043,20 @@ public class SettingsActivity extends Activity {
     }
 
     private void computerHelp() {
+        if (prefs.serviceOn()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Как отключить службу Luch")
+                    .setMessage("Если на проекторе уже разрешён ADB, прочитайте список служб с компьютера:\n"
+                            + "adb shell settings get secure enabled_accessibility_services\n\n"
+                            + "Удалите из списка только запись Luch, сохранив остальные через двоеточие. "
+                            + "Запишите оставшийся список командой:\n"
+                            + "adb shell settings put secure enabled_accessibility_services <список>\n\n"
+                            + "Если в списке был только Luch, выполните:\n"
+                            + "adb shell settings delete secure enabled_accessibility_services")
+                    .setPositiveButton("Понятно", null)
+                    .show();
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle("Если пункта нет")
                 .setMessage("Luch работает и без этого. Откройте его из списка приложений или сделайте "

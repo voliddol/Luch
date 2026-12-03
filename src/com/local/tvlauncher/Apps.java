@@ -4,9 +4,12 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.drawable.Drawable;
+import android.provider.Settings;
 import android.widget.Toast;
 
 import java.text.Collator;
@@ -31,13 +34,15 @@ final class Apps {
         final Drawable banner;    // 16:9 TV banner, may be null
         final Drawable icon;
         final boolean leanback;
+        final long firstInstallTime;
 
-        App(String component, String label, Drawable banner, Drawable icon, boolean leanback) {
+        App(String component, String label, Drawable banner, Drawable icon, boolean leanback, long firstInstallTime) {
             this.component = component;
             this.label = label;
             this.banner = banner;
             this.icon = icon;
             this.leanback = leanback;
+            this.firstInstallTime = firstInstallTime;
         }
 
         String pkg() {
@@ -60,7 +65,8 @@ final class Apps {
     static boolean same(List<App> a, List<App> b) {
         if (a == null || b == null || a.size() != b.size()) return false;
         for (int i = 0; i < a.size(); i++) {
-            if (!a.get(i).component.equals(b.get(i).component) || !a.get(i).label.equals(b.get(i).label)) {
+            if (!a.get(i).component.equals(b.get(i).component) || !a.get(i).label.equals(b.get(i).label)
+                    || a.get(i).firstInstallTime != b.get(i).firstInstallTime) {
                 return false;
             }
         }
@@ -85,7 +91,7 @@ final class Apps {
                 } catch (Exception ignored) {
                 }
                 boolean leanback = pm.getLeanbackLaunchIntentForPackage(cn.getPackageName()) != null;
-                out.add(new App(c, String.valueOf(ai.loadLabel(pm)).trim(), banner, ai.loadIcon(pm), leanback));
+                out.add(new App(c, String.valueOf(ai.loadLabel(pm)).trim(), banner, ai.loadIcon(pm), leanback, 0));
             } catch (Exception ignored) {
                 // Uninstalled since; the full load will drop it.
             }
@@ -95,10 +101,14 @@ final class Apps {
 
     /** All launchable apps except this launcher, sorted by name. TV (leanback) entries win. */
     static List<App> load(Context ctx) {
+        return load(ctx, false);
+    }
+
+    static List<App> load(Context ctx, boolean withInstallTimes) {
         PackageManager pm = ctx.getPackageManager();
         Map<String, App> byPkg = new LinkedHashMap<>();
-        collect(ctx, pm, Intent.CATEGORY_LEANBACK_LAUNCHER, true, byPkg);
-        collect(ctx, pm, Intent.CATEGORY_LAUNCHER, false, byPkg);
+        collect(ctx, pm, Intent.CATEGORY_LEANBACK_LAUNCHER, true, withInstallTimes, byPkg);
+        collect(ctx, pm, Intent.CATEGORY_LAUNCHER, false, withInstallTimes, byPkg);
 
         List<App> list = new ArrayList<>(byPkg.values());
         final Collator collator = Collator.getInstance(new Locale("ru"));
@@ -112,7 +122,7 @@ final class Apps {
     }
 
     private static void collect(Context ctx, PackageManager pm, String category, boolean leanback,
-                                Map<String, App> byPkg) {
+                                boolean withInstallTimes, Map<String, App> byPkg) {
         Intent i = new Intent(Intent.ACTION_MAIN).addCategory(category);
         int flags = PackageManager.MATCH_DIRECT_BOOT_AWARE | PackageManager.MATCH_DIRECT_BOOT_UNAWARE;
         for (ResolveInfo ri : pm.queryIntentActivities(i, flags)) {
@@ -132,14 +142,22 @@ final class Apps {
                 icon = pm.getDefaultActivityIcon();
             }
             String comp = new ComponentName(ai.packageName, ai.name).flattenToShortString();
-            byPkg.put(ai.packageName, new App(comp, label, banner, icon, leanback));
+            long installed = 0;
+            if (withInstallTimes) {
+                try {
+                    installed = pm.getPackageInfo(ai.packageName, 0).firstInstallTime;
+                } catch (PackageManager.NameNotFoundException | SecurityException ignored) {
+                    // The package may be unavailable by the time we ask for its date.
+                }
+            }
+            byPkg.put(ai.packageName, new App(comp, label, banner, icon, leanback, installed));
         }
     }
 
     /** The HDMI tile, or null if this device has no known way to switch to HDMI. */
     static App hdmi(Context ctx) {
         if (hdmiIntent(ctx) == null && sourcePickerIntent(ctx) == null) return null;
-        return new App(HDMI, "HDMI", null, null, true);
+        return new App(HDMI, "HDMI", null, null, true, 0);
     }
 
     /** Autostart follows the application when an update replaces its launcher alias. */
@@ -232,6 +250,72 @@ final class Apps {
             if (toast) Toast.makeText(ctx, "Не удалось запустить: " + e.getMessage(), Toast.LENGTH_LONG).show();
             return false;
         }
+    }
+
+    static Intent deviceSettingsIntent(Context ctx) {
+        PackageManager pm = ctx.getPackageManager();
+        Intent settings = pm.getLeanbackLaunchIntentForPackage("com.android.tv.settings");
+        if (settings != null) settings = systemSettingsIntent(ctx, settings);
+        if (settings != null) return settings;
+
+        settings = systemSettingsIntent(ctx, new Intent(Settings.ACTION_SETTINGS));
+        if (settings != null) return settings;
+
+        for (PackageInfo pkg : systemSettingsPackages(ctx, 0)) {
+            Intent candidate = pm.getLeanbackLaunchIntentForPackage(pkg.packageName);
+            if (candidate == null) candidate = pm.getLaunchIntentForPackage(pkg.packageName);
+            if (candidate == null) continue;
+            settings = systemSettingsIntent(ctx, candidate);
+            if (settings != null) return settings;
+        }
+        return null;
+    }
+
+    static Intent systemSettingsIntent(Context ctx, Intent intent) {
+        PackageManager pm = ctx.getPackageManager();
+        if (intent.getComponent() != null) {
+            return trustedSettingsActivity(ctx, intent.resolveActivityInfo(pm, 0)) ? intent : null;
+        }
+        ComponentName preferred = intent.resolveActivity(pm);
+        Intent fallback = null;
+        for (ResolveInfo candidate : pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)) {
+            ActivityInfo info = candidate.activityInfo;
+            if (!trustedSettingsActivity(ctx, info)) continue;
+            ComponentName component = new ComponentName(info.packageName, info.name);
+            Intent explicit = new Intent(intent).setComponent(component);
+            if (component.equals(preferred)) return explicit;
+            if (fallback == null) fallback = explicit;
+        }
+        return fallback;
+    }
+
+    static List<PackageInfo> systemSettingsPackages(Context ctx, int flags) {
+        List<PackageInfo> out = new ArrayList<>();
+        PackageManager pm = ctx.getPackageManager();
+        try {
+            for (PackageInfo pkg : pm.getInstalledPackages(0)) {
+                if (!trustedSettingsPackage(pkg.applicationInfo)
+                        || !pkg.packageName.toLowerCase(Locale.ROOT).contains("setting")) continue;
+                try {
+                    out.add(flags == 0 ? pkg : pm.getPackageInfo(pkg.packageName, flags));
+                } catch (PackageManager.NameNotFoundException ignored) {
+                    // This package may have changed during enumeration.
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Some firmwares restrict enumeration; the known system intent handlers still work.
+        }
+        return out;
+    }
+
+    private static boolean trustedSettingsActivity(Context ctx, ActivityInfo info) {
+        return info != null && info.enabled && info.exported && trustedSettingsPackage(info.applicationInfo)
+                && (info.permission == null || ctx.checkSelfPermission(info.permission) == PackageManager.PERMISSION_GRANTED);
+    }
+
+    private static boolean trustedSettingsPackage(ApplicationInfo info) {
+        return info != null && info.enabled && !info.packageName.contains("stubs")
+                && (info.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
     }
 
     /** Package names that provide a HOME screen, except this launcher. */

@@ -13,8 +13,9 @@ import android.graphics.drawable.GradientDrawable;
  * of once per layer, which matters on a weak projector chip. Kept in memory between screens.
  */
 final class Backdrop {
-    private static Bitmap cached;
-    private static String cachedKey;
+    private static volatile Backdrop cache = new Backdrop();
+    private Bitmap cached;
+    private String cachedKey;
 
     private Backdrop() {
     }
@@ -23,7 +24,11 @@ final class Backdrop {
      * The baked background, or null for plain black. For the banner mode only the shades are baked
      * (transparent elsewhere), because the banner under them changes with the focus.
      */
-    static synchronized Bitmap get(Context c, Prefs prefs) {
+    static Bitmap get(Context c, Prefs prefs) {
+        return cache.render(c, prefs);
+    }
+
+    private synchronized Bitmap render(Context c, Prefs prefs) {
         int mode = prefs.background();
         if (mode == Wallpaper.BLACK) return null;
         // Moving pictures (banner, animations, Ken Burns) lie under this layer: bake only the shades.
@@ -71,9 +76,9 @@ final class Backdrop {
     }
 
     /** Forget the cached bitmap, so its memory can be returned to the system. */
-    static synchronized void release() {
-        cached = null;
-        cachedKey = null;
+    static void release() {
+        // Never block the UI's memory callback on an in-progress image decode.
+        cache = new Backdrop();
     }
 
     private static void glow(Canvas canvas, int w, int h, float cx, float cy, float radius, float strength) {

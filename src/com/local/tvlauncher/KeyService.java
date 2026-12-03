@@ -31,7 +31,10 @@ public class KeyService extends AccessibilityService {
     private static final int REPLACE_LIMIT = 5;
     private static final long REPLACE_WINDOW_MS = 30_000;
 
+    // Both the Android service callbacks and the settings screen run on the main thread.
+    private static KeyService connected;
     private Prefs prefs;
+    private boolean stopping;
     private String lastWindowPkg = "";
     private String lastWindowClass = "";
     private boolean takingHomePress;
@@ -63,6 +66,8 @@ public class KeyService extends AccessibilityService {
     protected void onServiceConnected() {
         prefs = new Prefs(this);
         registerReceiver(unlocked, new IntentFilter(Intent.ACTION_USER_UNLOCKED));
+        connected = this;
+        stopping = false;
         if (prefs.returnAfterService()) {
             prefs.setReturnAfterService(false);
             Toast.makeText(this, "Готово: кнопка «Домой» подключена", Toast.LENGTH_LONG).show();
@@ -70,8 +75,29 @@ public class KeyService extends AccessibilityService {
         }
     }
 
+    static boolean requestDisable() {
+        KeyService service = connected;
+        if (service == null) return false;
+        try {
+            service.disableSelf();
+            service.stopping = true;
+            service.handler.removeCallbacks(service.replaceIfStillStock);
+            return true;
+        } catch (RuntimeException unavailable) {
+            Log.w(TAG, "cannot disable key service", unavailable);
+            return false;
+        }
+    }
+
+    @Override
+    public boolean onUnbind(Intent intent) {
+        if (connected == this) connected = null;
+        return super.onUnbind(intent);
+    }
+
     @Override
     public void onDestroy() {
+        if (connected == this) connected = null;
         handler.removeCallbacks(replaceIfStillStock);
         try {
             unregisterReceiver(unlocked);
@@ -162,7 +188,7 @@ public class KeyService extends AccessibilityService {
     }
 
     private boolean canOpenHome() {
-        if (prefs == null || prefs.selfDisabled()) return false;
+        if (connected != this || stopping || prefs.selfDisabled()) return false;
         UserManager um = (UserManager) getSystemService(USER_SERVICE);
         return prefs.earlyBoot() || um == null || um.isUserUnlocked();
     }
